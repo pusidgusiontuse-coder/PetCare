@@ -1,0 +1,13 @@
+.gradle/
+.idea/
+**/build/
+local.properties
+*.iml
+*.apk
+*.jks
+*.keystore
+
+google-services.json
+
+# Local Android build caches
+.kotlin/

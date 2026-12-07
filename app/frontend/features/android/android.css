@@ -1,0 +1,23 @@
+.android-update {
+  position: fixed;
+  z-index: 135;
+  inset: max(12px, env(safe-area-inset-top)) 14px auto auto;
+  box-sizing: border-box;
+  width: min(430px, calc(100vw - 28px));
+  padding: 18px 52px 18px 19px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 12px 40px #0004;
+}
+.android-update h2 { margin: 0 0 6px; font-size: 18px; line-height: 1.25; }
+.android-update p { margin: 0 0 9px; font-size: 14px; }
+.android-update small { display: block; color: var(--muted); }
+.android-update a { margin-block-end: 10px; }
+.android-update > button {
+  position: absolute; right: 5px; top: 5px; width: 44px; height: 44px;
+  color: inherit; background: transparent; border: 0; border-radius: 50%;
+  font-size: 25px; line-height: 1; cursor: pointer;
+}
+.android-update > button:focus-visible { outline: 2px solid var(--accent); }

@@ -104,7 +104,7 @@ def finish_attempt(db, ip, key, *, failed, reset):
         if ip_state:
             ip_state.failures += 1
             if ip_state.failures >= IP_LIMIT:
-                ip_state.blocked_until = now  # Timestamp of a persistent IP block.
+                ip_state.blocked_until = now  # Start timestamp of the IP block.
     blocked = None
     try:
         _check(db, ip_state, account, now)

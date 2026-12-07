@@ -20,7 +20,7 @@ export function HealthPage() {
           <div className="panel glass">
             <div className="panel-head">
               <h2>{uiText("Вес питомца")}</h2>
-              <button className="btn tiny" data-modal="weight" type="button">{"+ "+uiText("Измерение")}</button>
+              <button className="btn tiny" data-modal="weight" type="button">{uiText("Записать вес")}</button>
             </div>
             <div className="row space">
               <div id="last-weight" className="pet-name" />

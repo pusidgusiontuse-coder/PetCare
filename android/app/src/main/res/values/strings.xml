@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">PetCare</string>
+    <string name="loading">Opening PetCare…</string>
+    <string name="offline_title">Unable to open PetCare</string>
+    <string name="offline_detail">Check your internet connection and try again.</string>
+    <string name="retry">Try again</string>
+    <string name="no_handler">No app can open this link.</string>
+    <string name="file_picker_error">No app can select a file.</string>
+    <string name="download_saved">File saved.</string>
+    <string name="download_error">Could not save the file.</string>
+    <string name="download_browser">Open PetCare in a browser to download this file.</string>
+    <string name="notification_channel">PetCare notifications</string>
+</resources>
