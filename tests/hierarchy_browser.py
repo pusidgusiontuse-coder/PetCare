@@ -26,7 +26,7 @@ with sync_playwright() as p:
         page.locator('#close-editor').click()
         page.screenshot(path=f'/tmp/petcare-simpler-care-{width}.png',full_page=True)
         page.evaluate("show('profile')")
-        expect(page.locator('#profile .settings-group')).to_have_count(4)
+        expect(page.locator('#profile #notification-inbox > summary')).to_be_visible()
         expect(page.locator('#profile #btn-account-settings')).to_be_visible()
         expect(page.locator('#profile #install-petcare')).to_be_visible()
         expect(page.locator('#profile #avatar-preview')).to_have_count(0)
