@@ -143,15 +143,19 @@ export function MatchPage() {
               </label>
               <label className="field full">
                 {(uiText("Контакты хозяина для связи (обязательно)")+"\n              ")}
-                <input name="owner_contact" type="text" required placeholder={uiText("Telegram: @username, телефон +7 (999) 000-00-00 или WhatsApp")} />
+                <input name="owner_contact" type="text" required placeholder={uiText("Telegram: @username, телефон +1 (999) 000-00-00 или WhatsApp")} />
               </label>
               <label className="field full">
                 {(uiText("О питомце (характер, привычки, кого ищете)")+"\n              ")}
                 <textarea name="bio" rows={4} placeholder={uiText("Расскажите о характере питомца и кого ищете для прогулок или общения")} />
               </label>
               <ProfileGallery />
+              <label className="full">
+                <input name="is_published" type="checkbox" />
+                {uiText(" Показывать анкету другим владельцам")}
+              </label>
               <div className="form-actions full" style={{"justifyContent": "flex-start"}}>
-                <button type="submit" className="btn primary" id="btn-save-match-profile">{uiText("Опубликовать анкету")}</button>
+                <button type="submit" className="btn primary" id="btn-save-match-profile">{uiText("Сохранить анкету")}</button>
                 <span id="match-profile-feedback" className="small" role="status" aria-live="polite" />
               </div>
             </form>

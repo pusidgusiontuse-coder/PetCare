@@ -1,0 +1,12 @@
+<resources>
+    <string name="loading">Открываем PetCare…</string>
+    <string name="offline_title">Не удалось открыть PetCare</string>
+    <string name="offline_detail">Проверьте интернет и попробуйте ещё раз.</string>
+    <string name="retry">Повторить</string>
+    <string name="no_handler">Нет приложения для открытия ссылки.</string>
+    <string name="file_picker_error">Нет приложения для выбора файла.</string>
+    <string name="download_saved">Файл сохранён.</string>
+    <string name="download_error">Не удалось сохранить файл.</string>
+    <string name="download_browser">Для скачивания этого файла откройте PetCare в браузере.</string>
+    <string name="notification_channel">Уведомления PetCare</string>
+</resources>

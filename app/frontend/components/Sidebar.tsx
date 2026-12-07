@@ -1,7 +1,7 @@
 import { uiText } from '../i18n';
 
 import { LockIcon } from './GuestPreview';
-import { BrandName } from './Brand';
+import { BrandMark, BrandName } from './Brand';
 import { openBetaFeedback } from './BetaFeedback';
 
 export function Sidebar() {
@@ -9,7 +9,7 @@ export function Sidebar() {
     <>
       <aside className="sidebar" aria-label={uiText("Навигация")}>
         <button className="brand" type="button" aria-haspopup="dialog" aria-controls="beta-feedback-dialog" onClick={openBetaFeedback}>
-          <span className="brand-mark" aria-hidden="true" />
+          <BrandMark />
           <span className="brand-support">
             <BrandName />
             <span className="brand-support-label">{uiText('Поддержка')}</span>
@@ -68,14 +68,14 @@ export function Sidebar() {
             <svg aria-hidden="true">
               <use href="#clock" />
             </svg>
-            <span className="nav-label" data-mobile="Уход">{uiText("Уход и события")}</span>
+            <span className="nav-label" data-mobile={uiText("Уход")}>{uiText("Уход и события")}</span>
             <LockIcon />
           </a>
           <a href="#match" data-page="match" data-guest-lock aria-label={uiText("Друзья")}>
             <svg aria-hidden="true">
               <use href="#spark" />
             </svg>
-            <span className="nav-label" data-mobile="Друзья">{uiText("Друзья")}</span>
+            <span className="nav-label">{uiText("Друзья")}</span>
             <span id="match-nav-badge" className="nav-badge" hidden>
               0
             </span>

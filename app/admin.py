@@ -1,16 +1,20 @@
 """Administrator routes. Every private operation checks the actor on the server."""
 from datetime import datetime, timedelta
+from hashlib import sha256
 from ipaddress import ip_address
 import os
 from pathlib import Path
 import re
+from typing import Annotated
+from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field, StrictBool
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from pydantic import BaseModel, Field, StrictBool, StringConstraints
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 
+from android_client import UpdateSetting, device_label, publish_update, update_config
 from auth import get_current_user, get_password_hash, verify_password
 from database import get_db
 from features import Registration, delete_account_data, enforce_quota, password_ok, public_email, user_json
@@ -112,8 +116,36 @@ class SupportChange(BaseModel):
     support_contact: str = Field(max_length=500)
 
 
+class BroadcastInput(BaseModel):
+    request_id: UUID
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    body: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+
+
 def install_admin(app):
     router = APIRouter(prefix='/api/v1/admin', tags=['Администрирование'])
+
+    @router.post('/notifications', status_code=201)
+    def broadcast(data: BroadcastInput, tasks: BackgroundTasks, actor=Depends(require_admin), db=Depends(get_db)):
+        find_user(db, actor.id, lock=True)
+        key = sha256(f'broadcast:{actor.id}:{data.request_id}'.encode()).hexdigest()
+        item = db.query(models.InboxNotice).filter_by(key=key).first()
+        if item is None:
+            item = models.InboxNotice(key=key, title=data.title, body=data.body)
+            db.add(item)
+            audit(db, actor, actor.id, 'notification_broadcast')
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                item = db.query(models.InboxNotice).filter_by(key=key).first()
+                if item is None:
+                    raise
+        if (data.title, data.body) != (item.title, item.body):
+            raise HTTPException(409, 'Содержимое рассылки изменилось. Отправьте её повторно.')
+        from notifications import dispatch_broadcast
+        tasks.add_task(dispatch_broadcast, item.id)
+        return {'id': item.id}
 
     @router.get('/users')
     def users(offset: int = Query(0, ge=0), search: str = Query('', max_length=100),
@@ -255,7 +287,7 @@ def install_admin(app):
         query = db.query(models.LoginSession).filter_by(user_id=user_id)
         sessions = query.order_by(models.LoginSession.created_at.desc(), models.LoginSession.id).offset(offset).limit(50)
         return {'sessions': [
-            {'ip_address': entry.ip_address, 'device': entry.device, 'created_at': entry.created_at,
+            {'ip_address': entry.ip_address, 'device': device_label(entry.device or ''), 'created_at': entry.created_at,
              'expires_at': entry.expires_at, 'active': not entry.revoked and entry.expires_at > now}
             for entry in sessions
         ], 'total': query.count()}
@@ -292,6 +324,17 @@ def install_admin(app):
         audit(db, actor, actor.id, 'update_support_contact')
         db.commit()
         return {'support_contact': value}
+
+    @router.get('/android/update')
+    def get_android_update(actor=Depends(require_admin), db=Depends(get_db)):
+        return update_config(db)
+
+    @router.put('/android/update')
+    def set_android_update(data: UpdateSetting, actor=Depends(require_admin), db=Depends(get_db)):
+        result = publish_update(db, data)
+        audit(db, actor, actor.id, 'android_update')
+        db.commit()
+        return result
 
     @router.get('/blocked-ips')
     def blocked_ips(offset: int = Query(0, ge=0), actor=Depends(require_admin), db=Depends(get_db)):

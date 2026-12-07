@@ -3,19 +3,42 @@ from typing import Optional
 import re
 import uuid
 import bcrypt
-from jose import JWTError, jwt
-from fastapi import Depends, HTTPException, status, Request
+import jwt
+from jwt import InvalidTokenError
+from fastapi import Depends, HTTPException, status, Request, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from database import get_db, SessionLocal
 import models
 
-from settings import SECRET_KEY
+from settings import PRODUCTION, SECRET_KEY
 ALGORITHM = "HS256"
 DUMMY_PASSWORD_HASH = bcrypt.hashpw(b'not-an-account-password', bcrypt.gensalt()).decode()
-ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 30  # 30 дней
+PERMANENT_SESSION_EXPIRY = datetime(9999, 12, 31, 23, 59, 59)
+BROWSER_COOKIE_MAX_AGE = 400 * 24 * 60 * 60
+SESSION_COOKIE = '__Host-petcare_session' if PRODUCTION else 'petcare_session'
+SESSION_HINT = 'petcare_signed_in'
+BROWSER_HEADER = 'X-PetCare-Browser'
 
-security = HTTPBearer()
+security = HTTPBearer(auto_error=False)
+
+
+def set_browser_session(response: Response, token: str):
+    options = dict(max_age=BROWSER_COOKIE_MAX_AGE, secure=PRODUCTION, samesite='strict', path='/')
+    response.set_cookie(SESSION_COOKIE, token, httponly=True, **options)
+    response.set_cookie(SESSION_HINT, '1', **options)
+
+
+def session_response(request: Request, response: Response, token: str, user):
+    if request.headers.get(BROWSER_HEADER) != '1':
+        return {'access_token': token, 'token_type': 'bearer', 'user': user}
+    set_browser_session(response, token)
+    return {'user': user}
+
+
+def clear_browser_session(response: Response):
+    response.delete_cookie(SESSION_COOKIE, secure=PRODUCTION, httponly=True, samesite='strict')
+    response.delete_cookie(SESSION_HINT, secure=PRODUCTION, samesite='strict')
 
 def get_password_hash(password: str) -> str:
     pwd_bytes = password.encode('utf-8')
@@ -39,7 +62,7 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None, device: str = "Браузер", ip_address: str | None = None, *, expected_version: int | None = None) -> str:
     claims=data.copy()
-    expiry=datetime.utcnow()+(expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
+    expiry = PERMANENT_SESSION_EXPIRY if expires_delta is None else datetime.utcnow() + expires_delta
     sid=uuid.uuid4().hex
     with SessionLocal() as db:
         user=db.get(models.User,int(claims["sub"]))
@@ -52,22 +75,28 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None, d
 
 def get_current_user(
     request: Request,
-    credentials: HTTPAuthorizationCredentials = Depends(security),
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
     db: Session = Depends(get_db)
 ) -> models.User:
-    token = credentials.credentials
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Не удалось подтвердить учетные данные",
         headers={"WWW-Authenticate": "Bearer"},
     )
+    token = credentials.credentials if credentials else request.cookies.get(SESSION_COOKIE)
+    if not token:
+        raise credentials_exception
+    if credentials is None and request.method not in {'GET', 'HEAD', 'OPTIONS'}:
+        if request.headers.get(BROWSER_HEADER) != '1':
+            raise HTTPException(403, 'Запрос браузера не прошёл проверку CSRF')
     try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM],
+                             options={'require': ['sub', 'exp', 'jti', 'ver']})
         user_id = payload.get("sub")
         if user_id is None:
             raise credentials_exception
         user_id_int = int(user_id)
-    except (JWTError, ValueError, TypeError):
+    except (InvalidTokenError, ValueError, TypeError):
         raise credentials_exception
 
     user = db.query(models.User).filter(models.User.id == user_id_int).first()

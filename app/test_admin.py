@@ -29,7 +29,7 @@ def test_lock_expires_and_correct_password_resets_streak(monkeypatch):
     assert login('wrong').status_code == 401
 
 
-def test_ip_block_persists_across_accounts_and_admin_can_remove_it(monkeypatch):
+def test_ip_block_persists_until_admin_removes_it(monkeypatch):
     _, email, _ = user()
     _, _, admin = user(admin=True)
     monkeypatch.setattr(auth, 'verify_password', lambda candidate, _: candidate == 'test-password')
@@ -51,6 +51,14 @@ def test_ip_block_persists_across_accounts_and_admin_can_remove_it(monkeypatch):
         assert ip in [row['ip_address'] for row in client.get('/api/v1/admin/blocked-ips', headers=admin).json()['ips']]
         assert client.delete('/api/v1/admin/blocked-ips/' + ip, headers=admin).status_code == 200
         assert client.post('/api/v1/auth/login', json={'email': email, 'password': 'test-password'}).status_code == 200
+        with SessionLocal() as db:
+            state = db.get(models.LoginGuard, 'ip:' + ip)
+            state.failures = 50
+            state.blocked_until = datetime.utcnow() - timedelta(days=2)
+            db.commit()
+        assert ip in [row['ip_address'] for row in client.get('/api/v1/admin/blocked-ips', headers=admin).json()['ips']]
+        assert client.post('/api/v1/auth/login', json={'email': email, 'password': 'test-password'}).status_code == 403
+        assert client.delete('/api/v1/admin/blocked-ips/' + ip, headers=admin).status_code == 200
     finally:
         client.patch('/api/v1/admin/settings', json={'support_contact': ''}, headers=admin)
 
@@ -140,3 +148,62 @@ def test_admin_can_edit_and_delete_account_with_confirmation():
     with SessionLocal() as db:
         assert db.get(models.User, uid) is None
         assert db.get(models.Pet, owned['id']) is None
+
+
+def test_android_update_and_sign_in_device():
+    client = TestClient(main.app, client=('203.0.113.177', 50000))
+    user_id, email, member = user()
+    _, _, admin = user(admin=True)
+    public = '/api/v1/android/update'
+    private = '/api/v1/admin/android/update'
+    request = {'enabled': True, 'minimum_version': 3, 'download_path': '/static/petcare.apk'}
+    assert client.get(public).json()['enabled'] is False
+    assert client.put(private, headers=member, json=request).status_code == 403
+    assert client.put(private, headers=admin,
+                      json={**request, 'download_path': '//untrusted.example/fake.apk'}).status_code == 422
+    config = client.put(private, headers=admin, json=request)
+    assert config.status_code == 200
+    assert config.json()['deadline']
+    assert client.get(public).json() == config.json()
+    assert client.get(public).headers['cache-control'] == 'no-store'
+    assert client.put(private, headers=admin, json=request).json() == config.json()
+
+    login = client.post('/api/v1/auth/login', json={'email': email, 'password': 'test-password'},
+                        headers={'User-Agent': 'PetCareAndroid/2 (Android 16; Emulator) Mozilla/5.0'})
+    assert login.status_code == 200
+    history = client.get(f'/api/v1/admin/users/{user_id}/sessions', headers=admin).json()['sessions']
+    assert any(item['device'] == 'PetCare Android · Emulator · Android 16 · build 2' and item['active']
+               for item in history)
+    assert client.put(private, headers=admin, json={**request, 'enabled': False}).json()['deadline'] is None
+
+
+def test_firebase_broadcast_targets_only_active_android_sessions(monkeypatch):
+    from unittest.mock import patch
+
+    monkeypatch.setenv('PETCARE_FCM_CREDENTIALS_FILE', '/unused/test-key.json')
+    monkeypatch.delenv('VAPID_PRIVATE_KEY', raising=False)
+    client = TestClient(main.app, client=('203.0.113.178', 50000))
+    _, _, admin = user(admin=True)
+    _, email, _ = user()
+    _, expired_email, _ = user()
+
+    def register(address, token):
+        creds = client.post('/api/v1/auth/login', json={'email': address, 'password': 'test-password'})
+        assert creds.status_code == 200
+        headers = {'Authorization': 'Bearer ' + creds.json()['access_token']}
+        response = client.post('/api/v1/android/push', json={'token': token}, headers=headers)
+        assert len(response.json()['binding']) == 64
+        return headers
+
+    register(email, 'token_active:abcd1234567890123456')
+    expired = register(expired_email, 'token_revoked:abcd1234567890123456')
+    assert client.post('/api/v1/auth/logout', headers=expired).status_code == 200
+    body = {'title': 'PetCare', 'body': 'Тест доставки', 'request_id': str(uuid4())}
+    with patch('android_push.send') as send:
+        assert client.post('/api/v1/admin/notifications', json=body, headers=admin).status_code == 201
+        send.assert_called_once()
+        data, title, message, *_ = send.call_args.args
+        assert data['token'].startswith('token_active:')
+        assert (title, message) == (body['title'], body['body'])
+        assert client.post('/api/v1/admin/notifications', json=body, headers=admin).status_code == 201
+        send.assert_called_once()

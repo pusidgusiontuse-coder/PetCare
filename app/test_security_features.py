@@ -116,19 +116,59 @@ def test_preferences_persist_per_account(client):
     assert not client.get('/api/v1/notifications/settings',headers=other).json()['quietEnabled']
     assert client.put('/api/v1/notifications/settings',headers=h,json={'quietStart':'99:10'}).status_code==422
 
+
+def test_notification_inbox_and_admin_broadcast(client, monkeypatch):
+    from notifications import send_broadcasts
+
+    _, _, admin = user(admin=True)
+    uid, _, member = user()
+    other_id, _, other = user()
+    assert client.get('/api/v1/notifications/settings', headers=member).json()['backgroundPushEnabled'] is True
+    client.put('/api/v1/notifications/settings', headers=other, json={'backgroundPushEnabled': False}).raise_for_status()
+    message = {'request_id': str(uuid.uuid4()), 'title': 'С Новым годом!', 'body': 'Загляните в оформление.'}
+    assert client.post('/api/v1/admin/notifications', headers=member, json=message).status_code == 403
+    first = client.post('/api/v1/admin/notifications', headers=admin, json=message)
+    assert first.status_code == 201
+    assert client.post('/api/v1/admin/notifications', headers=admin, json=message).json() == first.json()
+    with SessionLocal() as db:
+        db.add(models.InboxNotice(key='my-reminder', user_id=uid, title='Уход', body='Личное напоминание'))
+        for index, recipient in enumerate((uid, other_id)):
+            db.add(models.PushSubscription(user_id=recipient, endpoint=f'https://fcm.googleapis.com/broadcast-test-{index}', data='{}'))
+        db.commit()
+    member_inbox = client.get('/api/v1/notifications/inbox', headers=member).json()['items']
+    other_inbox = client.get('/api/v1/notifications/inbox', headers=other).json()['items']
+    assert [item['title'] for item in member_inbox] == ['Уход', message['title']]
+    assert [item['title'] for item in other_inbox] == [message['title']]
+    late_user = user()[2]
+    assert client.get('/api/v1/notifications/inbox', headers=late_user).json()['items'] == []
+    monkeypatch.setenv('VAPID_PRIVATE_KEY', 'test-key')
+    with SessionLocal() as db, patch('pywebpush.webpush') as send:
+        send_broadcasts(db)
+        send_broadcasts(db)
+        assert send.call_count == 1
+        assert json.loads(send.call_args.kwargs['data'])['page'] == 'profile'
+
 def test_push_ssrf_blocked(client):
     assert client.post('/api/v1/notifications/subscribe',headers=user()[2],json={'endpoint':'https://127.0.0.1/private','keys':{'auth':'x','p256dh':'x'}}).status_code==422
 
 def test_free_limit_and_admin_entitlements(client):
     uid,email,h=user();admin=user(admin=True)
-    for _ in range(3):pet(client,h)
-    r=client.post('/api/v1/pets',headers=h,json={'name':'Fourth','species':'Кот','birth_date':'2024-01-01'})
+    first = pet(client,h)
+    assert client.get('/api/v1/billing/status',headers=h).json()['pet_limit'] == 1
+    second = {'name':'Second','species':'Кот','birth_date':'2024-01-01'}
+    r=client.post('/api/v1/pets',headers=h,json=second)
     assert r.status_code==403,r.text
+    other = user()[2]
+    assert client.post('/api/v1/pets/join-by-code',headers=other,json={'invite_code':first['share_code']}).status_code == 200
+    assert client.post('/api/v1/pets',headers=other,json=second).status_code == 403
     assert client.get('/api/v1/admin/users',headers=h).status_code==403
     assert client.patch(f'/api/v1/admin/users/{uid}/premium',headers=h,json={'enabled':True}).status_code==403
     assert client.patch(f'/api/v1/admin/users/{uid}/premium',headers=admin[2],json={'enabled':True,'days':30}).status_code==200
     pet(client,h)
     assert client.get('/api/v1/billing/status',headers=h).json()['premium']
+    assert client.patch(f'/api/v1/admin/users/{uid}/premium',headers=admin[2],json={'enabled':False}).status_code == 200
+    assert len(client.get('/api/v1/pets',headers=h).json()) == 2
+    assert client.post('/api/v1/pets',headers=h,json=second).status_code == 403
 
 def test_admin_block_revoke_and_no_promotion(client):
     uid,email,h=user();admin=user(admin=True)
@@ -318,3 +358,85 @@ def valid_image():
     from io import BytesIO
     from PIL import Image
     data=BytesIO();Image.new('RGB',(2,2)).save(data,format='PNG');return data.getvalue()
+
+
+def test_revocation_rotates_the_invitation_and_preserves_explicit_regrant(client):
+    owner, viewer = user(), user()
+    card = pet(client, owner[2])
+    path = f"/api/v1/pets/{card['id']}"
+    grant = {'email': viewer[1], 'role': 'viewer'}
+    assert client.post(path + '/members', headers=owner[2], json=grant).status_code == 200
+    member, = client.get(path + '/members', headers=owner[2]).json()
+    assert client.delete(path + f"/members/{member['id']}", headers=owner[2]).status_code == 200
+    with SessionLocal() as db:
+        assert db.get(models.PetMember, member['id']).role == 'revoked'
+        assert db.get(models.Pet, card['id']).share_code != card['share_code']
+    assert client.get(path + '/members', headers=owner[2]).json() == []
+    assert client.post(path + '/members', headers=owner[2], json=grant).status_code == 200
+    assert client.get(path, headers=viewer[2]).status_code == 200
+
+
+def test_match_contacts_require_mutual_consent_and_published_profiles(client):
+    first, second = user(), user()
+    a, b = (f"/api/v1/pets/{pet(client, account[2])['id']}" for account in (first, second))
+    profile = {'name': 'Лапа', 'species': 'Кошка', 'owner_contact': '@test-contact'}
+    first_profile = client.post(a + '/match-profile', headers=first[2], json=profile).json()
+    second_profile = client.post(b + '/match-profile', headers=second[2], json=profile).json()
+    assert first_profile['owner_contact'] == profile['owner_contact']
+    suggestions = client.get(a + '/match-data', headers=first[2]).json()['recommendations']
+    assert next(item for item in suggestions if item['id'] == second_profile['id'])['owner_contact'] is None
+    for path, account, candidate in ((a, first, second_profile), (b, second, first_profile)):
+        response = client.post(path + '/match-decision', headers=account[2],
+                               json={'target_profile_id': candidate['id'], 'decision': 'like'})
+        assert response.status_code == 200, response.text
+    matches = client.get(a + '/match-data', headers=first[2]).json()['my_likes']
+    assert next(item for item in matches if item['id'] == second_profile['id'])['owner_contact'] == profile['owner_contact']
+    assert client.put(b + '/match-profile', headers=second[2], json={**profile, 'is_published': False}).status_code == 200
+    listings = client.get(a + '/match-data', headers=first[2]).json()
+    assert all(item['id'] != second_profile['id'] for key in ('incoming_likes', 'my_likes', 'recommendations')
+               for item in listings[key])
+
+
+def test_browser_session_requires_csrf_header_and_clears_on_logout(client):
+    _, email, _ = user()
+    browser = {auth.BROWSER_HEADER: '1'}
+    login = client.post('/api/v1/auth/login', headers=browser, json={'email': email, 'password': 'test-password'})
+    assert login.status_code == 200 and 'access_token' not in login.json()
+    cookie = next(value for value in login.headers.get_list('set-cookie') if value.startswith(auth.SESSION_COOKIE + '='))
+    assert 'HttpOnly' in cookie and 'SameSite=strict' in cookie and f'Max-Age={auth.BROWSER_COOKIE_MAX_AGE}' in cookie
+    with SessionLocal.begin() as db:
+        account = db.query(models.User).filter_by(email=email).one()
+        account.is_admin = True
+        session = db.query(models.LoginSession).filter_by(user_id=account.id).order_by(
+            models.LoginSession.created_at.desc()
+        ).first()
+        session.created_at -= timedelta(days=45)
+        assert session.expires_at == auth.PERMANENT_SESSION_EXPIRY
+    refreshed = client.get('/api/v1/auth/session', headers=browser)
+    assert refreshed.json()['email'] == email
+    assert f'Max-Age={auth.BROWSER_COOKIE_MAX_AGE}' in refreshed.headers['set-cookie']
+    assert client.post('/api/v1/auth/logout').status_code == 403
+    assert client.post('/api/v1/auth/logout', headers=browser).status_code == 200
+    assert client.cookies.get(auth.SESSION_COOKIE) is None
+    assert client.get('/api/v1/auth/me').status_code == 401
+
+
+def test_archive_lists_metadata_and_shares_quota_with_health_attachments(client, monkeypatch):
+    import uploads
+
+    monkeypatch.setattr(uploads, 'MAX_ARCHIVE_ATTACHMENTS', 1)
+    account = user()
+    path = f"/api/v1/pets/{pet(client, account[2])['id']}"
+    file_data = 'data:text/plain;base64,aGk='
+    record = client.post(path + '/health-records', headers=account[2], json={
+        'event_date': '2026-11-21', 'record_type': 'other',
+        'title': 'Note', 'file_name': 'note.txt', 'file_data': file_data,
+    })
+    assert record.status_code == 201, record.text
+    record_id = record.json()['id']
+    meta, = client.get(path, headers=account[2]).json()['health_records']
+    assert meta['has_attachment'] and 'file_data' not in meta
+    assert client.get(f'/api/v1/health-records/{record_id}/download', headers=account[2]).content == b'hi'
+    assert client.post(path + '/documents', headers=account[2], json={
+        'title': 'Document', 'date': '2026-11-21', 'file_data': file_data,
+    }).status_code == 413

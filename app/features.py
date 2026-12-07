@@ -13,14 +13,16 @@ from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
 from urllib.parse import urlparse
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import text, or_, update
+from sqlalchemy import text, or_, select, update
 from sqlalchemy.exc import IntegrityError
 import models
+from android_push import PREFIX as FCM_PREFIX, binding as android_push_binding
 from database import get_db
+from android_client import device_label, update_config
 from settings import SECRET_KEY
 from login_guard import account_key, check_ip, finish_attempt, peer_ip, precheck, support_contact
 
@@ -109,7 +111,13 @@ class MemberChange(BaseModel):
     role: str = 'viewer'
     expires_at: datetime | None = None
 
+class AndroidPushToken(BaseModel):
+    token: str = Field(min_length=16, max_length=4096, pattern=r'^[A-Za-z0-9:_-]+$')
+
+
 class PreferenceInput(BaseModel):
+    pushEnabled: bool = True
+    backgroundPushEnabled: bool = True
     quietEnabled: bool = False
     quietStart: str = '22:00'
     quietEnd: str = '08:00'
@@ -188,7 +196,7 @@ def delete_account_data(db, u):
     for p in owned_pets:
         db.delete(p)
     db.query(models.PetMember).filter(models.PetMember.user_id==u.id).delete()
-    for cls in (models.LoginSession,models.NotificationPreference,models.PushSubscription,models.EmailChallenge,models.RecoveryAction):
+    for cls in (models.LoginSession,models.NotificationPreference,models.PushSubscription,models.EmailChallenge,models.RecoveryAction,models.InboxNotice):
         db.query(cls).filter(cls.user_id==u.id).delete(synchronize_session=False)
     db.delete(u)
 
@@ -196,11 +204,25 @@ def delete_account_data(db, u):
 def premium(u):
     return bool(u.premium_permanent or (u.premium_until and u.premium_until > datetime.utcnow()))
 
+FREE_PET_LIMIT = 1
+
+
 def enforce_pet_limit(db, user):
-    if premium(user): return
-    own=db.query(models.Pet).filter(models.Pet.owner_id==user.id).count()
-    shared=db.query(models.PetMember).filter(models.PetMember.user_id==user.id,or_(models.PetMember.expires_at.is_(None),models.PetMember.expires_at>datetime.utcnow())).count()
-    if own+shared>=3: raise HTTPException(403,'В бесплатной версии можно добавить до трёх питомцев. Для большего количества нужен платный доступ.')
+    # Serialize new pets and shared access granted to the same account.
+    user = db.get(models.User, user.id, with_for_update=True, populate_existing=True)
+    if premium(user):
+        return
+    owned = select(models.Pet.id).where(models.Pet.owner_id == user.id)
+    shared = select(models.PetMember.id).where(
+        models.PetMember.user_id == user.id,
+        models.PetMember.role.in_(['viewer', 'editor', 'co_owner']),
+        or_(models.PetMember.expires_at.is_(None), models.PetMember.expires_at > datetime.utcnow()),
+    )
+    count = len(db.scalars(owned.limit(FREE_PET_LIMIT).with_for_update()).all())
+    if count < FREE_PET_LIMIT:
+        count += len(db.scalars(shared.limit(FREE_PET_LIMIT - count).with_for_update()).all())
+    if count >= FREE_PET_LIMIT:
+        raise HTTPException(403, 'В бесплатной версии доступен один питомец. Для добавления ещё одного нужен Premium.')
 
 def user_json(u):
     return dict(id=u.id, full_name=u.full_name, email=u.email, timezone=u.timezone, theme=u.theme, email_verified=u.email_verified, is_admin=u.is_admin, disabled=u.disabled, premium=premium(u), premium_until=u.premium_until.isoformat() if u.premium_until else None)
@@ -225,7 +247,10 @@ def reminder_transition(db, reminder, previous):
     return values
 
 def install_features(app):
-    from auth import get_current_user, verify_password, get_password_hash, create_access_token
+    from auth import (
+        BROWSER_HEADER, SESSION_COOKIE, clear_browser_session, create_access_token,
+        get_current_user, get_password_hash, session_response, set_browser_session, verify_password,
+    )
     router = APIRouter(prefix='/api/v1')
     replaced = {'/api/v1/auth/register','/api/v1/auth/login','/api/v1/auth/user','/api/v1/auth/profile','/api/v1/auth/session','/api/v1/auth/me','/api/v1/documents/{doc_id}'}
     # Preserve document delete: replaced below with a reversible server operation.
@@ -244,7 +269,7 @@ def install_features(app):
         return {'support_contact': support_contact(db)}
 
     @router.post('/auth/login')
-    def login(data: LoginInput, request: Request, db=Depends(get_db)):
+    def login(data: LoginInput, request: Request, response: Response, db=Depends(get_db)):
         from auth import DUMMY_PASSWORD_HASH
         identity = data.email.strip().lower()
         ip = peer_ip(request)
@@ -273,15 +298,18 @@ def install_features(app):
         if not allowed:
             raise HTTPException(401, 'Неверная почта, логин или пароль')
         current = db.get(models.User, uid)
-        ttl = timedelta(hours=8) if current.is_admin else None
-        token = create_access_token({'sub': str(uid)}, expires_delta=ttl,
-                                    device=request.headers.get('user-agent', 'Браузер')[:200],
+        token = create_access_token({'sub': str(uid)},
+                                    device=device_label(request.headers.get('user-agent', '')),
                                     ip_address=ip, expected_version=version)
-        return {'access_token': token, 'token_type': 'bearer', 'user': user_json(current)}
+        return session_response(request, response, token, user_json(current))
 
     @router.get('/auth/session')
     @router.get('/auth/me')
-    def me(u=Depends(get_current_user)): return user_json(u)
+    def me(request: Request, response: Response, u=Depends(get_current_user)):
+        if request.headers.get(BROWSER_HEADER) == '1' and not request.headers.get('Authorization'):
+            if token := request.cookies.get(SESSION_COOKIE):
+                set_browser_session(response, token)
+        return user_json(u)
 
     @router.post('/auth/codes')
     def code(data: CodeRequest, request: Request, db=Depends(get_db)):
@@ -308,7 +336,7 @@ def install_features(app):
         return issue_code(db,email,data.purpose,u.id,payload,language=request.headers.get('X-PetCare-Language'))
 
     @router.post('/auth/confirm')
-    def confirm(data: CodeConfirm, request: Request, db=Depends(get_db)):
+    def confirm(data: CodeConfirm, request: Request, response: Response, db=Depends(get_db)):
         check_ip(db, peer_ip(request))
         item=db.get(models.EmailChallenge,data.challenge_id)
         if item and item.purpose in ('password_change','password_reset'): password_ok(data.new_password or '')
@@ -335,12 +363,17 @@ def install_features(app):
             if u.is_admin: raise HTTPException(400, 'Перед удалением снимите роль администратора')
             delete_account_data(db, u)
             db.commit()
+            clear_browser_session(response)
             return {'deleted': True}
         elif item.purpose=='verify_email': u.email_verified=True
         if item.purpose in ('password_reset','password_change','email_change'):
             db.query(models.EmailChallenge).filter(models.EmailChallenge.user_id==u.id).update({'consumed':True})
         db.commit(); db.refresh(u)
-        return {'access_token':create_access_token({'sub':str(u.id)}, expires_delta=timedelta(hours=8) if u.is_admin else None, device=request.headers.get('user-agent', 'Браузер')[:200], ip_address=peer_ip(request)),'token_type':'bearer','user':user_json(u)}
+        token = create_access_token(
+            {'sub': str(u.id)},
+            device=device_label(request.headers.get('user-agent', '')), ip_address=peer_ip(request),
+        )
+        return session_response(request, response, token, user_json(u))
 
     @router.put('/auth/user')
     @router.patch('/auth/profile')
@@ -365,26 +398,33 @@ def install_features(app):
         s.revoked=True; db.commit(); return {'status':'ok'}
 
     @router.post('/auth/logout')
-    def logout(request:Request,u=Depends(get_current_user),db=Depends(get_db)):
-        db.get(models.LoginSession,request.state.session_id).revoked=True; db.commit(); return {'status':'ok'}
+    def logout(request:Request,response:Response,u=Depends(get_current_user),db=Depends(get_db)):
+        db.get(models.LoginSession, request.state.session_id).revoked = True
+        db.commit()
+        clear_browser_session(response)
+        return {'status': 'ok'}
 
     @router.post('/auth/logout-all')
-    def logout_all(u=Depends(get_current_user),db=Depends(get_db)):
-        u.token_version+=1; db.query(models.LoginSession).filter(models.LoginSession.user_id==u.id).update({'revoked':True}); db.commit(); return {'status':'ok'}
+    def logout_all(response:Response,u=Depends(get_current_user),db=Depends(get_db)):
+        u.token_version += 1
+        db.query(models.LoginSession).filter(models.LoginSession.user_id == u.id).update({'revoked': True})
+        db.commit()
+        clear_browser_session(response)
+        return {'status': 'ok'}
 
-    def owner(db,pet_id,u):
-        p=db.get(models.Pet,pet_id)
+    def owner(db,pet_id,u, *, lock=False):
+        p=db.get(models.Pet,pet_id,with_for_update=lock)
         if not p or p.owner_id!=u.id: raise HTTPException(403,'Только владелец управляет доступом')
         return p
 
     @router.get('/pets/{pet_id}/members')
     def members(pet_id:int,u=Depends(get_current_user),db=Depends(get_db)):
         owner(db,pet_id,u)
-        return [dict(id=m.id,user_id=m.user_id,email=m.user.email,name=m.user.full_name,role=m.role,expires_at=m.expires_at) for m in db.query(models.PetMember).filter(models.PetMember.pet_id==pet_id).all()]
+        return [dict(id=m.id,user_id=m.user_id,email=m.user.email,name=m.user.full_name,role=m.role,expires_at=m.expires_at) for m in db.query(models.PetMember).filter(models.PetMember.pet_id==pet_id,models.PetMember.role.in_(['viewer','editor','co_owner'])).all()]
 
     @router.post('/pets/{pet_id}/members')
     def grant(pet_id:int,data:MemberChange,u=Depends(get_current_user),db=Depends(get_db)):
-        owner(db,pet_id,u)
+        owner(db,pet_id,u,lock=True)
         try: email=normalize_email(data.email)
         except ValueError: raise HTTPException(422,'Неверная почта')
         target=db.query(models.User).filter(models.User.email==email).first()
@@ -393,23 +433,84 @@ def install_features(app):
         expiry=data.expires_at
         if expiry and expiry.tzinfo: expiry=expiry.astimezone(ZoneInfo('UTC')).replace(tzinfo=None)
         if expiry and expiry<=datetime.utcnow(): raise HTTPException(422,'Срок должен быть в будущем')
-        m=db.query(models.PetMember).filter(models.PetMember.pet_id==pet_id,models.PetMember.user_id==target.id).first()
-        if not m: enforce_pet_limit(db,target); m=models.PetMember(pet_id=pet_id,user_id=target.id); db.add(m)
-        m.role=data.role; m.expires_at=expiry; db.commit(); return {'status':'ok'}
+        m=db.query(models.PetMember).filter(models.PetMember.pet_id==pet_id,models.PetMember.user_id==target.id).with_for_update().first()
+        if not m or m.role == 'revoked' or (m.expires_at and m.expires_at <= datetime.utcnow()):
+            enforce_pet_limit(db, target)
+        if not m:
+            m = models.PetMember(pet_id=pet_id, user_id=target.id)
+            db.add(m)
+        m.role = data.role
+        m.expires_at = expiry
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            if not db.query(models.PetMember).filter_by(pet_id=pet_id, user_id=target.id).first():
+                raise
+            raise HTTPException(409, 'Доступ уже изменился. Повторите операцию.') from None
+        return {'status': 'ok'}
 
     @router.delete('/pets/{pet_id}/members/{member_id}')
     def remove_member(pet_id:int,member_id:int,u=Depends(get_current_user),db=Depends(get_db)):
-        owner(db,pet_id,u); m=db.get(models.PetMember,member_id)
-        if not m or m.pet_id!=pet_id: raise HTTPException(404,'Участник не найден')
-        db.delete(m); db.commit(); return {'status':'ok'}
+        pet = owner(db, pet_id, u, lock=True)
+        member = db.get(models.PetMember, member_id, with_for_update=True)
+        if not member or member.pet_id != pet_id or member.role == 'revoked':
+            raise HTTPException(404, 'Участник не найден')
+        db.query(models.PetMember).filter_by(pet_id=pet_id, user_id=member.user_id).update({'role': 'revoked'})
+        pet.share_code = models.generate_pet_share_code()
+        db.commit()
+        return {'status': 'ok', 'share_code': pet.share_code}
 
     @router.post('/pets/{pet_id}/rotate-code')
     def rotate(pet_id:int,u=Depends(get_current_user),db=Depends(get_db)):
-        p=owner(db,pet_id,u); p.share_code=models.generate_pet_share_code(); db.commit(); return {'share_code':p.share_code}
+        p=owner(db,pet_id,u,lock=True); p.share_code=models.generate_pet_share_code(); db.commit(); return {'share_code':p.share_code}
+
+    @router.get('/android/update')
+    def android_update(response: Response, db=Depends(get_db)):
+        response.headers['Cache-Control'] = 'no-store'
+        return update_config(db)
+
+    @router.post('/android/push')
+    def register_android_push(data: AndroidPushToken, request: Request,
+                              u=Depends(get_current_user), db=Depends(get_db)):
+        endpoint = FCM_PREFIX + hashlib.sha256(data.token.encode()).hexdigest()
+        session_id = request.state.session_id
+        entry = db.query(models.PushSubscription).filter_by(endpoint=endpoint).with_for_update().first()
+        if entry is None:
+            entry = models.PushSubscription(endpoint=endpoint)
+            db.add(entry)
+        entry.user_id = u.id
+        entry.data = json.dumps({'token': data.token, 'session_id': session_id})
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(409, 'Повторите регистрацию уведомлений.') from None
+        return {'binding': android_push_binding(session_id)}
 
     @router.get('/notifications/settings')
     def preferences(u=Depends(get_current_user),db=Depends(get_db)):
-        p=db.get(models.NotificationPreference,u.id); return json.loads(p.data) if p else PreferenceInput().model_dump()
+        p = db.get(models.NotificationPreference, u.id)
+        return PreferenceInput.model_validate_json(p.data) if p else PreferenceInput()
+
+    @router.get('/notifications/inbox')
+    def inbox(before: int | None = Query(None, gt=0), u=Depends(get_current_user), db=Depends(get_db)):
+        notice = models.InboxNotice
+        own = db.query(notice).filter(notice.user_id == u.id)
+        broadcasts = db.query(notice).filter(notice.user_id.is_(None))
+        if u.created_at:
+            broadcasts = broadcasts.filter(notice.created_at >= u.created_at)
+        # Select each audience independently so both can use the user/id index.
+        if before is not None:
+            own = own.filter(notice.id < before)
+            broadcasts = broadcasts.filter(notice.id < before)
+        items = sorted(own.order_by(notice.id.desc()).limit(31).all()
+                       + broadcasts.order_by(notice.id.desc()).limit(31).all(),
+                       key=lambda item: item.id, reverse=True)
+        return {'items': [{'id': item.id, 'title': item.title, 'body': item.body,
+                           'broadcast': item.user_id is None,
+                           'created_at': item.created_at.isoformat() + 'Z'} for item in items[:30]],
+                'next_before': items[29].id if len(items) > 30 else None}
 
     @router.put('/notifications/settings')
     def save_preferences(data:PreferenceInput,u=Depends(get_current_user),db=Depends(get_db)):
@@ -470,11 +571,13 @@ def install_features(app):
         v.pop('id',None)
         from datetime import date
         if v.get('date'): v['date']=date.fromisoformat(v['date'])
+        from uploads import enforce_attachment_quota
+        enforce_attachment_quota(db, r.pet_id, v.get('file_data'))
         db.add(models.Document(**v)); db.commit(); return {'status':'ok'}
 
     @router.get('/billing/status')
     def billing(u=Depends(get_current_user)):
-        return {'premium':premium(u),'pet_limit':None if premium(u) else 3,'is_admin':u.is_admin,'premium_until':u.premium_until}
+        return {'premium':premium(u),'pet_limit':None if premium(u) else FREE_PET_LIMIT,'is_admin':u.is_admin,'premium_until':u.premium_until}
 
     @router.get('/account/export')
     def export(u=Depends(get_current_user),db=Depends(get_db)):
@@ -506,8 +609,10 @@ def install_features(app):
         return FileResponse(static/name, media_type='application/manifest+json')
     @app.get('/sw.js',include_in_schema=False)
     def service_worker(): return FileResponse(static/'sw.js',media_type='text/javascript',headers={'Cache-Control':'no-cache','Service-Worker-Allowed':'/'})
+    from fastapi.middleware.gzip import GZipMiddleware
     from fastapi.staticfiles import StaticFiles
-    app.mount('/static',StaticFiles(directory=static),name='static')
+    app.mount('/static', GZipMiddleware(StaticFiles(directory=static), minimum_size=1024, compresslevel=4),
+              name='static')
 
     @app.get('/admin', include_in_schema=False)
     def admin_shell():
