@@ -2607,6 +2607,8 @@ function openAuthDialog(mode = 'login') {
   if (!$('auth-dialog').open) $('auth-dialog').showModal();
 }
 
+$('guest-create-account').onclick = () => openAuthDialog('register');
+$('guest-sign-in').onclick = () => openAuthDialog('login');
 $('tab-login').onclick = () => openAuthDialog('login');
 $('tab-register').onclick = () => openAuthDialog('register');
 $('close-auth-dialog').onclick = () => $('auth-dialog').close();
@@ -2896,7 +2898,7 @@ setInterval(() => void refreshSharedCare(), 15000);
   }).observe(document.body, { childList: true, subtree: true });
   document.addEventListener('keydown', event => { if (event.target.matches(selector) && ['Enter',' '].includes(event.key)) { event.preventDefault(); open(event.target); } });
   document.addEventListener('pointerdown', event => {
-    if (event.button === 0 && event.target.matches(selector) && !event.target.disabled && !event.target.readOnly) {
+    if (event.pointerType === 'mouse' && event.button === 0 && event.target.matches(selector) && !event.target.disabled && !event.target.readOnly) {
       event.preventDefault(); open(event.target);
     }
   });

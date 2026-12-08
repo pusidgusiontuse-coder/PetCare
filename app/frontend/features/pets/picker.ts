@@ -39,8 +39,13 @@ function bindPicker<T extends CatalogEntry>(root: HTMLElement, onSelect: Catalog
   let matches: readonly T[] = [];
   let buttons: HTMLButtonElement[] = [];
   let highlighted = -1;
+  let openListeners: AbortController | undefined;
+  let optionPointer: number | undefined;
 
   function close() {
+    openListeners?.abort();
+    openListeners = undefined;
+    optionPointer = undefined;
     menu.hidden = true;
     search.setAttribute('aria-expanded', 'false');
     search.removeAttribute('aria-activedescendant');
@@ -83,6 +88,24 @@ function bindPicker<T extends CatalogEntry>(root: HTMLElement, onSelect: Catalog
   }
 
   function open(query: string) {
+    if (!openListeners) {
+      openListeners = new AbortController();
+      const options = { signal: openListeners.signal };
+      document.addEventListener('click', event => {
+        if (root.contains(event.target as Node)) return;
+        commitExact();
+        close();
+      }, { ...options, capture: true });
+      for (const type of ['pointerup', 'pointercancel'] as const) {
+        document.addEventListener(type, event => {
+          if (event.pointerId === optionPointer) optionPointer = undefined;
+        }, { ...options, capture: true });
+      }
+      const dialog = root.closest('dialog');
+      dialog?.addEventListener('close', () => {
+        if (!dialog.open || !root.isConnected) close();
+      }, options);
+    }
     menu.hidden = false;
     search.setAttribute('aria-expanded', 'true');
     render(query);
@@ -114,18 +137,22 @@ function bindPicker<T extends CatalogEntry>(root: HTMLElement, onSelect: Catalog
   }
 
   search.addEventListener('blur', () => {
+    if (optionPointer !== undefined) return;
     commitExact();
     close();
   });
-  // A pointer selecting an option must not blur and close the list before click.
+  // Keep the option mounted through a tap that dismisses the keyboard.
   results.addEventListener('pointerdown', event => {
-    if (event.button === 0 && (event.target as HTMLElement).closest('button')) event.preventDefault();
-  });
+    if (!event.isPrimary || event.button !== 0 || !(event.target as HTMLElement).closest('button')) return;
+    optionPointer = event.pointerId;
+    event.preventDefault();
+  }, { capture: true });
 
   search.addEventListener('keydown', event => {
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Tab') {
       commitExact();
+      close();
       return;
     }
     if (event.key === 'Enter') {
