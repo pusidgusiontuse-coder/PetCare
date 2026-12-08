@@ -10,6 +10,7 @@ export function installCustomSelects() {
   menu.hidden = true;
   const topLayer = typeof menu.showPopover === 'function';
   if (topLayer) menu.setAttribute('popover', 'manual');
+  const touchPrimary = window.matchMedia('(pointer: coarse)');
 
   let field: HTMLSelectElement | null = null;
   let entries: HTMLButtonElement[] = [];
@@ -118,8 +119,9 @@ export function installCustomSelects() {
   }
 
   function dropdown(target: EventTarget | null) {
-    return target instanceof HTMLSelectElement && !target.multiple && target.size <= 1 && !target.disabled
-      ? target : null;
+    if (!(target instanceof HTMLSelectElement) || target.multiple || target.size > 1 || target.disabled) return null;
+    if (touchPrimary.matches && target.closest('#editor')) return null;
+    return target;
   }
 
   document.addEventListener('pointerdown', event => {

@@ -102,12 +102,16 @@ with sync_playwright() as p:
     expect(page.locator('.guest-card .guest-lock-icon')).to_have_count(5)
     demo_requests = []
     page.on('request', lambda request: demo_requests.append(request.url) if '/auth/demo-login/' in request.url else None)
-    page.locator('.guest-card').nth(1).click()
-    expect(page.locator('#auth-dialog')).to_be_visible()
-    page.locator('#tab-register').click()
+    expect(page.locator('.guest-example-label')).to_have_text('Пример')
+    page.locator('#guest-create-account').focus()
+    assert page.locator('#guest-create-account').evaluate("(button) => getComputedStyle(button).outlineStyle !== 'none'")
+    page.keyboard.press('Enter')
     expect(page.locator('#auth-dialog-title')).to_have_text('Регистрация в PetCare')
-    page.locator('#auth-guest-preview').click()
+    page.get_by_role('button', name='Посмотреть возможности').click()
     expect(page.locator('#guest-preview')).to_be_visible()
+    page.locator('#guest-sign-in').click()
+    expect(page.locator('#auth-dialog-title')).to_have_text('Вход в PetCare')
+    page.locator('#close-auth-dialog').click()
     assert not demo_requests and page.evaluate("localStorage.getItem('petcare_jwt')") is None
     page.locator('.nav [data-page=health]').click()
     pending=[]
@@ -127,11 +131,13 @@ with sync_playwright() as p:
     context.close()
 
     # Browser locale applies until a visitor explicitly chooses a language.
-    with browser.new_context(locale='en-GB') as context:
+    with browser.new_context(locale='en-GB', viewport={'width': 375, 'height': 812}) as context:
         page = context.new_page()
         page.goto(BASE)
         expect(page.locator('html')).to_have_attribute('lang', 'en')
-        expect(page.locator('#guest-preview h1')).to_have_text('PetCare dashboard')
+        expect(page.locator('#guest-preview h1')).to_have_text('Your pet’s health and care in one place')
+        expect(page.locator('.guest-example-label')).to_have_text('Example')
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         picker = page.locator('#guest-preview .language-picker select')
         picker.select_option('ru')
         expect(page.locator('html')).to_have_attribute('lang', 'ru')

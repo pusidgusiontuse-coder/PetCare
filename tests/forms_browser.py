@@ -6,7 +6,8 @@ BASE = os.environ.get('PETCARE_TEST_URL', 'http://127.0.0.1:8002')
 with sync_playwright() as p:
     browser = p.chromium.launch(headless=True)
     for width, height in ((1440, 900), (375, 812), (812, 375)):
-        context = browser.new_context(locale='ru-RU', viewport={'width':width,'height':height}, reduced_motion='reduce')
+        touch = width < 1024
+        context = browser.new_context(locale='ru-RU', viewport={'width':width,'height':height}, reduced_motion='reduce', has_touch=touch)
         result = context.request.post(BASE + '/api/v1/auth/demo-login/1', headers={'X-PetCare-Browser': '1'})
         assert result.ok
         context.add_init_script("window.__PETCARE_TEST__=true;")
@@ -24,6 +25,38 @@ with sync_playwright() as p:
             assert page.locator('#editor [required]').count() > 0
             page.locator('#editor').screenshot(path=f'/tmp/petcare-{kind}-{width}.png')
             page.locator('#close-editor').click()
+        if touch:
+            page.evaluate("openModal('pet')")
+            page.locator('#pet-species-search').fill('кош')
+            page.get_by_role('option', name='Кошка', exact=True).tap()
+            page.locator('#pet-breed-search').fill('мейн')
+            breed_option = page.get_by_role('option', name='Мейн-кун', exact=True)
+            # The mobile keyboard can dismiss and blur the field before the tap generates a click.
+            breed_option.evaluate("""option => option.addEventListener('pointerdown', () => {
+                document.querySelector('#pet-breed-search').blur();
+            }, { once: true })""")
+            breed_option.tap()
+            expect(page.locator('#editor [name=breed]')).to_have_value('Мейн-кун')
+            sterilized = page.locator('#editor [name=sterilized]')
+            sterilized.tap()
+            expect(page.locator('#petcare-select-options')).to_have_count(0)
+            sterilized.select_option('Нет')
+            expect(sterilized).to_have_value('Нет')
+            page.locator('#close-editor').tap()
+            page.locator('#pet-discard-confirm').tap()
+        else:
+            page.evaluate("openModal('pet')")
+            species = page.locator('#pet-species-search')
+            species.fill('кош')
+            species.press('ArrowDown')
+            species.press('Enter')
+            breed = page.locator('#pet-breed-search')
+            breed.fill('мейн')
+            breed.press('ArrowDown')
+            breed.press('Enter')
+            expect(page.locator('#editor [name=breed]')).to_have_value('Мейн-кун')
+            page.locator('#close-editor').click()
+            page.locator('#pet-discard-confirm').click()
         for kind in ('reminder','feeding-log','document','shopping','vet-contact','profile','member','avatar','settings','meal-plan'):
             page.evaluate('(kind) => openExtraModal(kind)', kind)
             expect(page.locator('#editor')).to_be_visible()
@@ -32,7 +65,12 @@ with sync_playwright() as p:
             page.locator('#close-editor').click()
         page.evaluate("openModal('weight')")
         date = page.locator('#editor [name=date]')
-        date.focus(); page.keyboard.press('Enter')
+        if touch:
+            date.dispatch_event('pointerdown', {'pointerType': 'touch', 'button': 0, 'isPrimary': True})
+            expect(page.locator('#temporal-picker')).to_be_hidden()
+            date.tap()
+        else:
+            date.focus(); page.keyboard.press('Enter')
         expect(page.locator('#temporal-picker')).to_be_visible()
         page.locator('#picker-direct').fill('29.02.2024')
         page.locator('#picker-apply').click()

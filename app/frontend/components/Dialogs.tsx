@@ -35,7 +35,7 @@ export function Dialogs() {
             <Brand />
           </div>
           <h2 id="auth-dialog-title" className="auth-title">{uiText("Вход в PetCare")}</h2>
-          <p className="auth-sub">{uiText("Единый сервис заботы о здоровье, питании и совместном уходе за питомцами")}</p>
+          <p className="auth-sub">{uiText("Храните прививки и документы питомца, планируйте уход и делитесь доступом с семьёй.")}</p>
         </div>
         <div className="auth-tabs" role="tablist">
           <button type="button" className="auth-tab active" id="tab-login" role="tab" aria-selected="true">{uiText("Вход")}</button>
@@ -58,7 +58,7 @@ export function Dialogs() {
           </div>
           <button type="submit" className="btn primary auth-submit" id="auth-submit-btn">{uiText("Войти в аккаунт")}</button>
         </form>
-        <button type="button" className="btn ghost auth-preview" id="auth-guest-preview">{uiText("Посмотреть без аккаунта")}</button>
+        <button type="button" className="btn ghost auth-preview" id="auth-guest-preview">{uiText("Посмотреть возможности")}</button>
       </dialog>
       <dialog id="temporal-picker" aria-labelledby="picker-title" aria-describedby="picker-context">
         <div className="picker-heading">
